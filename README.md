@@ -318,6 +318,11 @@ TCP_PORTS=443(,80)
 # Удалите порт 443, если не нужно обрабатывать QUIC
 UDP_PORTS=443(,50000:50099)
 
+# Максимальный размер reply-пакета для NFQUEUE
+# Пакеты больше этого значения проходят мимо nfqws2
+# 0 - отключить ограничение
+REPLY_MAX_LEN=1600
+
 # Политика доступа (только для Keenetic/Netcraze)
 POLICY_NAME="nfqws"
 
@@ -447,6 +452,42 @@ dig +short HTTPS example.com
    Обычно возникают не на кинетиках. Решение - установить busybox: `opkg install busybox` или отдельно пакеты `opkg install coreutils-readlink coreutils-dirname`
 4. `Failed to download the package list from https://nfqws.github.io/nfqws2-keenetic/all/Packages.gz`<br/>
    Скорее всего не устеновлен пакет `wget-ssl`. Если вы уверены, что он установлен – переустановите его: `opkg install --force-reinstall wget-ssl`
+
+### Роутер перезагружается на MediaTek (Kernel BUG в pskb_expand_head)
+
+На роутерах MediaTek (Xiaomi AX6S/AX3200, mt7622 и другие) с OpenWrt при просмотре YouTube может возникать паника ядра:
+
+```text
+Kernel BUG at pskb_expand_head
+Call trace:
+ ...
+ ip_forward
+ ...
+ nfnetlink_queue
+ netlink_sendmsg
+```
+
+Это не ошибка конфигурации nfqws2. Пакет возвращается из NFQUEUE, `ip_forward()` вызывает `skb_cow()`, а в `pskb_expand_head()` стоит `BUG_ON(skb_shared(skb))`. В ядрах 6.6/6.12, которые использует OpenWrt, эта проверка всё ещё приводит к panic. Подтверждение и расшифровка стека: [#81](https://github.com/nfqws/nfqws2-keenetic/issues/81), [openwrt#26151](https://github.com/openwrt/openwrt/issues/26151), [openwrt#25935](https://github.com/openwrt/openwrt/issues/25935).
+
+Что можно сделать:
+
+1. Убедиться, что в конфиге `REPLY_MAX_LEN=1600` (значение по умолчанию). Крупные reply-пакеты не попадают в NFQUEUE, поэтому проблемный путь (сегментация GSO-суперпакета внутри nfqueue) не используется. Если нужно обрабатывать и крупные ответы, поставьте `REPLY_MAX_LEN=0`, но на MediaTek это возвращает риск перезагрузки.<br/>
+   Проверить правило можно так:
+   ```sh
+   iptables -t mangle -S nfqws_pre | grep length
+   ```
+2. Проверить `rx-gro-list` на WAN и нижних интерфейсах `br-lan`:
+   ```sh
+   ethtool -k wan | grep rx-gro-list
+   ```
+   Если включён — выключить на всех интерфейсах, участвующих в forwarding:
+   ```sh
+   ethtool -K wan rx-gro-list off
+   ```
+   Настройка не сохраняется после перезагрузки. Её нужно повторять при `ifup` (hotplug-скрипт) или отключать `rx-gro-list` на уровне прошивки.
+3. Полностью устраняет панику только исправление ядра. В mainline есть коммит `c7d8bc3dd511`, который заменяет `BUG_ON()` на возврат `-EINVAL` (пакет просто теряется). В стабильных 6.6/6.12 его пока нет; запрос на backport оставлен в [openwrt#26151](https://github.com/openwrt/openwrt/issues/26151). Для собственной сборки патч можно применить вручную.
+
+`panic_on_oops=0` не поможет: BUG в interrupt context всё равно приводит к panic.
 
 ### Как использовать несколько стратегий
 

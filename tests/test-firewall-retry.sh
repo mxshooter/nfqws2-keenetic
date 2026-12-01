@@ -33,6 +33,9 @@ for cmd in iptables ip6tables; do
       while IFS= read -r args; do
         index=$((index + 1))
         case " $args " in *' -N '*|*' -C '*) continue ;; esac
+        # The xt_length capability probe is allowed to fail: without it the
+        # firewall falls back to queueing every reply and still starts.
+        case " $args " in *' -m length '*'-j RETURN'*) continue ;; esac
         count=0 fail_at=$index
         : > "$work/commands"
         if _firewall_start "$cmd"; then

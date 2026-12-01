@@ -270,6 +270,21 @@ _firewall_start() {
   MAX_PKT_IN=15
   MAX_PKT_OUT=15
 
+  # Replies larger than this are not sent to NFQUEUE. On MediaTek a forwarded
+  # UDP reply is often a fraglist GSO super-packet assembled by rx-gro-list.
+  # nfqws2 does not request NFQA_CFG_F_GSO, so the kernel has to segment such a
+  # packet inside nfqueue, and the resulting skb can reach ip_forward() with an
+  # extra reference. Kernels used by OpenWrt and Keenetic still contain
+  # BUG_ON(skb_shared(skb)) in pskb_expand_head(), so the router panics instead
+  # of dropping one packet. Skipping oversized replies lets the stack segment
+  # them on the normal output path.
+  # 0 disables the limit. 1600 keeps every non-GSO packet of a 1500-byte MTU
+  # link, including IPv6 headers.
+  local REPLY_LIMIT="${REPLY_MAX_LEN-1600}"
+  case "$REPLY_LIMIT" in
+    '' | *[!0-9]*) REPLY_LIMIT=1600 ;;
+  esac
+
   JNFQ="-j NFQUEUE --queue-num $NFQUEUE_NUM --queue-bypass"
   CONN_CHECK="-m mark ! --mark $MARK_PROCESSED"
   CONN_SET_EXCLUDE="-j CONNMARK --set-xmark $MARK_EXCLUDE"
@@ -300,6 +315,23 @@ _firewall_start() {
 
   $CMD -w -t mangle -N $IPT_GROUP_PRE 2>/dev/null
   $CMD -w -t mangle -F $IPT_GROUP_PRE || rc=1
+
+  # xt_length comes with iptables-mod-ipopt on OpenWrt and with the Keenetic
+  # netfilter modules. Do not break the whole firewall on a build without it:
+  # fall back to queueing every reply instead of failing to add the rules.
+  local REPLY_GUARD=""
+  if [ "$REPLY_LIMIT" -gt 0 ]; then
+    if $CMD -w -t mangle -A $IPT_GROUP_PRE -m length --length 0:$REPLY_LIMIT -j RETURN 2>/dev/null; then
+      if ! $CMD -w -t mangle -D $IPT_GROUP_PRE -m length --length 0:$REPLY_LIMIT -j RETURN 2>/dev/null; then
+        # A leftover probe rule would return before the queue rules and skip
+        # every reply. The chain is still empty here, so just flush it.
+        $CMD -w -t mangle -F $IPT_GROUP_PRE 2>/dev/null || rc=1
+      fi
+      REPLY_GUARD="-m length --length 0:$REPLY_LIMIT"
+    else
+      echo "REPLY_MAX_LEN is ignored: xt_length is not available" >&2
+    fi
+  fi
 
   # Replies must be intercepted after reverse NAT. In PREROUTING a reply to a
   # LAN client still carries the WAN address, while nfqws2 saw the outgoing
@@ -349,13 +381,13 @@ _firewall_start() {
 
     # NFQUEUE rules (process only packets NOT marked as processed)
     if [ -n "$UDP_PORTS" ]; then
-      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p udp -m multiport --sports $UDP_PORTS $CB_REPLY --connbytes 1:$MAX_PKT_IN $JNFQ || rc=1
+      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p udp -m multiport --sports $UDP_PORTS $CB_REPLY --connbytes 1:$MAX_PKT_IN $REPLY_GUARD $JNFQ || rc=1
     fi
     if [ -n "$TCP_PORTS" ]; then
-      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS $CB_REPLY --connbytes 1:$MAX_PKT_IN $JNFQ || rc=1
-      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS --tcp-flags syn,ack syn,ack $JNFQ || rc=1
-      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS --tcp-flags fin fin $JNFQ || rc=1
-      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS --tcp-flags rst rst $JNFQ || rc=1
+      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS $CB_REPLY --connbytes 1:$MAX_PKT_IN $REPLY_GUARD $JNFQ || rc=1
+      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS --tcp-flags syn,ack syn,ack $REPLY_GUARD $JNFQ || rc=1
+      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS --tcp-flags fin fin $REPLY_GUARD $JNFQ || rc=1
+      $CMD -w -t mangle -A $IPT_GROUP_PRE -i $IFACE $CONN_CHECK -p tcp -m multiport --sports $TCP_PORTS --tcp-flags rst rst $REPLY_GUARD $JNFQ || rc=1
     fi
   done
   return "$rc"
