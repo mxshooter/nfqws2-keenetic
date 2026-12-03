@@ -53,13 +53,14 @@ reply_rules() {
   grep -F -- "-i $ISP_INTERFACE" "$work/commands" | grep -F -- "--sports $1"
 }
 
-# Default: both protocol replies are limited to 1600 bytes, upload is not.
+# Default: the experimental limit is off, replies are queued without a length
+# match and upload rules are not limited either.
 unset REPLY_MAX_LEN
 check_start
-reply_rules 443 | grep -Fq -- '--length 0:1600' || fail 'UDP reply rule has no length limit'
-reply_rules 80,443 | grep -Fq -- '--length 0:1600' || fail 'TCP reply rule has no length limit'
-if grep -F -- '--dports' "$work/commands" | grep -Fq -- '--length'; then
-  fail 'upload rules must not be limited'
+reply_rules 443 | grep -Fq -- '-j NFQUEUE' || fail 'UDP reply rule is missing'
+reply_rules 80,443 | grep -Fq -- '-j NFQUEUE' || fail 'TCP reply rule is missing'
+if grep -Fq -- '-m length' "$work/commands"; then
+  fail 'default config still adds the length match'
 fi
 
 # A custom limit is used verbatim.
@@ -67,10 +68,13 @@ REPLY_MAX_LEN=9000
 check_start
 reply_rules 443 | grep -Fq -- '--length 0:9000' || fail 'custom limit was not applied'
 
-# Invalid values fall back to the safe default instead of failing.
+# Invalid values disable the limit instead of failing.
 REPLY_MAX_LEN=not-a-number
 check_start
-reply_rules 443 | grep -Fq -- '--length 0:1600' || fail 'invalid limit did not fall back to 1600'
+if grep -Fq -- '-m length' "$work/commands"; then
+  fail 'invalid limit did not fall back to disabled'
+fi
+reply_rules 443 | grep -Fq -- '-j NFQUEUE' || fail 'UDP reply rule is missing after invalid limit'
 
 # Zero disables the limit completely, including the capability probe.
 REPLY_MAX_LEN=0

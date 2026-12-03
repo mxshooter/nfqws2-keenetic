@@ -270,19 +270,17 @@ _firewall_start() {
   MAX_PKT_IN=15
   MAX_PKT_OUT=15
 
-  # Replies larger than this are not sent to NFQUEUE. On MediaTek a forwarded
-  # UDP reply is often a fraglist GSO super-packet assembled by rx-gro-list.
-  # nfqws2 does not request NFQA_CFG_F_GSO, so the kernel has to segment such a
-  # packet inside nfqueue, and the resulting skb can reach ip_forward() with an
-  # extra reference. Kernels used by OpenWrt and Keenetic still contain
-  # BUG_ON(skb_shared(skb)) in pskb_expand_head(), so the router panics instead
-  # of dropping one packet. Skipping oversized replies lets the stack segment
-  # them on the normal output path.
-  # 0 disables the limit. 1600 keeps every non-GSO packet of a 1500-byte MTU
-  # link, including IPv6 headers.
-  local REPLY_LIMIT="${REPLY_MAX_LEN-1600}"
+  # Optional reply length guard. This is experimental and disabled by default:
+  # the reported panic stack (nfqnl_reinject -> ip_rcv_finish -> ip_forward ->
+  # skb_cow) comes from a queue in PREROUTING, while these rules hook
+  # INPUT/FORWARD, so the limit is not a proven workaround for it. It does keep
+  # oversized replies out of NFQUEUE, but fraglist GSO also produces small
+  # aggregates that a length match cannot catch.
+  # 0 disables the limit. Setting e.g. 1600 keeps every non-GSO packet of a
+  # 1500-byte MTU link, including IPv6 headers, out of the check.
+  local REPLY_LIMIT="${REPLY_MAX_LEN-0}"
   case "$REPLY_LIMIT" in
-    '' | *[!0-9]*) REPLY_LIMIT=1600 ;;
+    '' | *[!0-9]*) REPLY_LIMIT=0 ;;
   esac
 
   JNFQ="-j NFQUEUE --queue-num $NFQUEUE_NUM --queue-bypass"
